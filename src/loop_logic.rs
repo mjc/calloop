@@ -382,6 +382,8 @@ pub struct EventLoop<'l, Data> {
     signals: Arc<Signals>,
     // A caching vector for synthetic poll events
     synthetic_events: Vec<PollEvent>,
+    // Reuse the converted readiness events across dispatches.
+    polled_events: Vec<PollEvent>,
 }
 
 impl<Data> Debug for EventLoop<'_, Data> {
@@ -427,6 +429,7 @@ impl<'l, Data> EventLoop<'l, Data> {
             }),
             poller,
             synthetic_events: vec![],
+            polled_events: vec![],
         })
     }
 
@@ -463,13 +466,13 @@ impl<'l, Data> EventLoop<'l, Data> {
                 }
             }
         }
-        let events = {
+        {
             let poll = self.handle.inner.poll.borrow();
             loop {
-                let result = poll.poll(timeout);
+                let result = poll.poll(timeout, &mut self.polled_events);
 
                 match result {
-                    Ok(events) => break events,
+                    Ok(()) => break,
                     Err(crate::Error::IoError(err)) if err.kind() == io::ErrorKind::Interrupted => {
                         // Interrupted by a signal. Update timeout and retry.
                         if let Some(to) = timeout {
@@ -484,7 +487,8 @@ impl<'l, Data> EventLoop<'l, Data> {
                     Err(err) => return Err(err),
                 };
             }
-        };
+        }
+        let events = &mut self.polled_events;
         {
             let mut extra_lifecycle_sources = self
                 .handle
@@ -509,7 +513,7 @@ impl<'l, Data> EventLoop<'l, Data> {
             }
         }
 
-        for event in self.synthetic_events.drain(..).chain(events) {
+        for event in self.synthetic_events.drain(..).chain(events.drain(..)) {
             // Get the registration token associated with the event.
             let reg_token = event.token.inner.forget_sub_id();
 
@@ -866,6 +870,28 @@ mod tests {
     use crate::{Dispatcher, Interest, Mode, generic::Generic};
 
     use super::EventLoop;
+
+    #[test]
+    fn repeated_dispatch_delivers_each_channel_event_once() {
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let (sender, receiver) = channel();
+        event_loop
+            .handle()
+            .insert_source(receiver, |event, _, received: &mut Vec<u32>| {
+                if let crate::channel::Event::Msg(value) = event {
+                    received.push(value);
+                }
+            })
+            .unwrap();
+
+        let mut received = Vec::new();
+        for value in 0..4 {
+            sender.send(value).unwrap();
+            event_loop.dispatch(Duration::ZERO, &mut received).unwrap();
+            event_loop.dispatch(Duration::ZERO, &mut received).unwrap();
+        }
+        assert_eq!(received, [0, 1, 2, 3]);
+    }
 
     #[test]
     fn dispatch_idle() {
